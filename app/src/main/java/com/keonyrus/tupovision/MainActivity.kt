@@ -130,6 +130,8 @@ class MainActivity : ComponentActivity() {
   private fun requestAndroidPermissions() {
     val wanted = ArrayList<String>()
     wanted.addAll(Engine.REQUIRED_PERMISSIONS)
+    // Optional: lets Claude put spoken reminders into the phone's calendar.
+    wanted.addAll(Reminders.PERMISSIONS)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       wanted.add(Manifest.permission.POST_NOTIFICATIONS)
     }

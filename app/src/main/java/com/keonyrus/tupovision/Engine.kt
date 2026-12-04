@@ -1209,6 +1209,7 @@ object Engine {
             chunker.push(event.delta).forEach { say(it) }
           }
           is ClaudeEvent.ToolUse -> Unit
+          is ClaudeEvent.ToolInput -> Unit
           is ClaudeEvent.Done -> {
             recordUsage(event.usage, model, countQuestion = true)
             log("Çeviri bitiş nedeni: ${event.stopReason}")
@@ -1297,6 +1298,8 @@ object Engine {
 
       // First call: Claude answers directly, or asks to look through the glasses.
       var toolId: String? = null
+      var toolName = ""
+      var toolInput = "{}"
       var stopReason = ""
       Claude.stream(key, Claude.buildBody(settings.model, instructions(), messages, MAX_ANSWER_TOKENS))
           .collect { event ->
@@ -1307,7 +1310,13 @@ object Engine {
                 chunker.push(event.delta).forEach { say(it) }
               }
               is ClaudeEvent.ToolUse -> {
-                if (event.name == Claude.LOOK_TOOL) toolId = event.id
+                if (event.name == Claude.LOOK_TOOL || event.name == Claude.REMIND_TOOL) {
+                  toolId = event.id
+                  toolName = event.name
+                }
+              }
+              is ClaudeEvent.ToolInput -> {
+                if (event.id == toolId) toolInput = event.json.ifBlank { "{}" }
               }
               is ClaudeEvent.Done -> {
                 stopReason = event.stopReason
@@ -1317,18 +1326,30 @@ object Engine {
           }
       chunker.flush()?.let { say(it) }
 
-      val lookId = toolId
-      val looked = stopReason == "tool_use" && lookId != null
-      if (looked && lookId != null) {
-        log("Claude bakmak istiyor")
+      val usedId = toolId
+      val usedTool = stopReason == "tool_use" && usedId != null
+      val looked = usedTool && toolName == Claude.LOOK_TOOL
+      if (usedTool && usedId != null) {
         update { it.copy(phase = Phase.THINKING) }
-        // Camera on and off runs on the main thread, like every other session call.
-        val jpeg = acquireFrame()
-        val preview = withContext(Dispatchers.Default) { jpeg?.let { Frames.preview(it) } }
-        update { it.copy(frame = preview, frameInfo = Frames.info) }
-        if (jpeg == null) log("Gözlükten görüntü yok")
-        messages.put(Claude.toolCallMessage(answer.toString(), lookId, Claude.LOOK_TOOL))
-        messages.put(Claude.toolResultMessage(lookId, jpeg))
+        if (toolName == Claude.LOOK_TOOL) {
+          log("Claude bakmak istiyor")
+          // Camera on and off runs on the main thread, like every other session call.
+          val jpeg = acquireFrame()
+          val preview = withContext(Dispatchers.Default) { jpeg?.let { Frames.preview(it) } }
+          update { it.copy(frame = preview, frameInfo = Frames.info) }
+          if (jpeg == null) log("Gözlükten görüntü yok")
+          messages.put(Claude.toolCallMessage(answer.toString(), usedId, Claude.LOOK_TOOL))
+          messages.put(Claude.toolResultMessage(usedId, jpeg))
+        } else {
+          val input = runCatching { org.json.JSONObject(toolInput) }.getOrDefault(org.json.JSONObject())
+          val outcome =
+              withContext(Dispatchers.IO) {
+                Reminders.add(app, input.optString("zaman"), input.optString("metin"))
+              }
+          log("Hatırlatıcı: ${outcome.message}")
+          messages.put(Claude.toolCallMessage(answer.toString(), usedId, Claude.REMIND_TOOL, input))
+          messages.put(Claude.textToolResultMessage(usedId, outcome.message, !outcome.ok))
+        }
         if (answer.isNotEmpty()) answer.append(' ')
         // Second call: the answer, now with the picture.
         Claude.stream(key, Claude.buildBody(settings.model, instructions(), messages, MAX_ANSWER_TOKENS))
@@ -1340,6 +1361,7 @@ object Engine {
                   chunker.push(event.delta).forEach { say(it) }
                 }
                 is ClaudeEvent.ToolUse -> Unit
+          is ClaudeEvent.ToolInput -> Unit
                 is ClaudeEvent.Done -> recordUsage(event.usage, settings.model, countQuestion = false)
               }
             }
@@ -1457,7 +1479,12 @@ object Engine {
           "görüntüyü betimleme. Sorunun konusu görünmüyor ya da okunamıyorsa bunu söyle. Bir " +
           "fotoğrafa bakılarak verildiği işaretlenmiş önceki yanıtlar, artık göremediğin gerçek " +
           "bir görüntüye dayanıyordu: bu nedenle onları sorgulama ve bu işareti asla sesli " +
-          "tekrarlama."
+          "tekrarlama. Kullanıcı bir şeyi belirli bir zamanda hatırlatmanı isterse “hatirlat” " +
+          "aracını kullan, ardından kurulan gün ve saati kısaca onayla; araç hata verirse " +
+          "nedenini söyle. Şu anki tarih ve saat: " +
+          java.text.SimpleDateFormat("d MMMM yyyy EEEE, HH:mm", Locale.forLanguageTag("tr-TR"))
+              .format(Date()) +
+          "."
 
   private fun cleanForSpeech(text: String): String =
       text.replace(Regex("[*#`_>|]"), "").replace(Regex("\\s+"), " ").trim()
@@ -1875,6 +1902,7 @@ object Engine {
                   when (event) {
                     is ClaudeEvent.Text -> answer.append(event.delta)
                     is ClaudeEvent.ToolUse -> Unit
+          is ClaudeEvent.ToolInput -> Unit
                     is ClaudeEvent.Done -> {
                       recordUsage(event.usage, _state.value.model, countQuestion = false)
                       log("Test bitiş nedeni: ${event.stopReason}")

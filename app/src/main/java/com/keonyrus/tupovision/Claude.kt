@@ -26,6 +26,8 @@ data class Usage(val inputTokens: Int, val outputTokens: Int)
 sealed class ClaudeEvent {
   data class Text(val delta: String) : ClaudeEvent()
   data class ToolUse(val id: String, val name: String) : ClaudeEvent()
+  /** The complete JSON input of a tool call, sent when its block ends. */
+  data class ToolInput(val id: String, val json: String) : ClaudeEvent()
   data class Done(val usage: Usage, val stopReason: String) : ClaudeEvent()
 }
 
@@ -37,6 +39,7 @@ object Claude {
   private const val MESSAGES_URL = "https://api.anthropic.com/v1/messages"
   private const val API_VERSION = "2023-06-01"
   const val LOOK_TOOL = "bak"
+  const val REMIND_TOOL = "hatirlat"
 
   /** The one tool: a picture of what the wearer is looking at, taken when Claude calls it. */
   fun tools(): JSONArray =
@@ -52,6 +55,39 @@ object Claude {
                           "kullan. Genel sorular için kullanma.",
                   )
                   .put("input_schema", JSONObject().put("type", "object").put("properties", JSONObject())),
+          )
+          .put(
+              JSONObject()
+                  .put("name", REMIND_TOOL)
+                  .put(
+                      "description",
+                      "Kullanıcının telefon takvimine, belirtilen zamanda bildirim veren bir " +
+                          "hatırlatıcı ekler. Kullanıcı bir şeyi belirli bir zamanda hatırlatmanı " +
+                          "istediğinde kullan. Zamanı sistem talimatındaki şu anki tarih ve saate " +
+                          "göre hesapla; saat belirtilmemişse makul bir saat seç ve yanıtta söyle.",
+                  )
+                  .put(
+                      "input_schema",
+                      JSONObject()
+                          .put("type", "object")
+                          .put(
+                              "properties",
+                              JSONObject()
+                                  .put(
+                                      "zaman",
+                                      JSONObject()
+                                          .put("type", "string")
+                                          .put("description", "Yerel saat, YYYY-MM-DDTHH:MM biçiminde"),
+                                  )
+                                  .put(
+                                      "metin",
+                                      JSONObject()
+                                          .put("type", "string")
+                                          .put("description", "Hatırlatılacak şey, kısa ve Türkçe"),
+                                  ),
+                          )
+                          .put("required", JSONArray().put("zaman").put("metin")),
+                  ),
           )
 
   fun textMessage(role: String, text: String): JSONObject =
@@ -69,13 +105,26 @@ object Claude {
           )
 
   /** The assistant turn that asked for the tool, replayed as the API expects it. */
-  fun toolCallMessage(textBefore: String, id: String, name: String): JSONObject {
+  fun toolCallMessage(
+      textBefore: String,
+      id: String,
+      name: String,
+      input: JSONObject = JSONObject(),
+  ): JSONObject {
     val content = JSONArray()
     if (textBefore.isNotBlank()) content.put(JSONObject().put("type", "text").put("text", textBefore))
     content.put(
-        JSONObject().put("type", "tool_use").put("id", id).put("name", name).put("input", JSONObject()),
+        JSONObject().put("type", "tool_use").put("id", id).put("name", name).put("input", input),
     )
     return JSONObject().put("role", "assistant").put("content", content)
+  }
+
+  /** A plain text tool result, such as the outcome of setting a reminder. */
+  fun textToolResultMessage(id: String, text: String, isError: Boolean): JSONObject {
+    val result =
+        JSONObject().put("type", "tool_result").put("tool_use_id", id).put("content", text)
+    if (isError) result.put("is_error", true)
+    return JSONObject().put("role", "user").put("content", JSONArray().put(result))
   }
 
   /** The picture, or the reason there is none, handed back to Claude. */
@@ -123,6 +172,8 @@ object Claude {
         var inputTokens = 0
         var outputTokens = 0
         var stopReason = ""
+        var toolId: String? = null
+        val toolJson = StringBuilder()
         connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
           readLoop@ while (true) {
             val line = reader.readLine() ?: break
@@ -144,6 +195,8 @@ object Claude {
               "content_block_start" -> {
                 val block = event.optJSONObject("content_block")
                 if (block?.optString("type") == "tool_use") {
+                  toolId = block.optString("id")
+                  toolJson.setLength(0)
                   send(ClaudeEvent.ToolUse(block.optString("id"), block.optString("name")))
                 }
               }
@@ -151,6 +204,15 @@ object Claude {
                 val delta = event.optJSONObject("delta")
                 if (delta?.optString("type") == "text_delta") {
                   send(ClaudeEvent.Text(delta.optString("text")))
+                } else if (delta?.optString("type") == "input_json_delta") {
+                  toolJson.append(delta.optString("partial_json"))
+                }
+              }
+              "content_block_stop" -> {
+                val id = toolId
+                if (id != null) {
+                  send(ClaudeEvent.ToolInput(id, toolJson.toString()))
+                  toolId = null
                 }
               }
               "message_delta" -> {

@@ -34,16 +34,17 @@ jobs:
         id: signing
         env:
           KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             printf '%s' "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/signing.p12"
             echo "SIGNING_KEYSTORE_FILE=$RUNNER_TEMP/signing.p12" >> "$GITHUB_ENV"
             echo "kind=project key" >> "$GITHUB_OUTPUT"
-          elif [ -f signing/lunettes.p12 ]; then
-            # Fixed key kept in this private repository, so every build installs over the last.
+          elif [ -f signing/lunettes.p12 ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            # Fixed key kept in the repository, encrypted; its password lives only in the
+            # SIGNING_KEYSTORE_PASSWORD Actions secret. Every build then installs over the last.
             cp signing/lunettes.p12 "$RUNNER_TEMP/signing.p12"
             echo "SIGNING_KEYSTORE_FILE=$RUNNER_TEMP/signing.p12" >> "$GITHUB_ENV"
-            echo "SIGNING_KEYSTORE_PASSWORD=$(cat signing/password.txt)" >> "$GITHUB_ENV"
             echo "kind=repository key" >> "$GITHUB_OUTPUT"
           else
             echo "kind=throwaway key" >> "$GITHUB_OUTPUT"
