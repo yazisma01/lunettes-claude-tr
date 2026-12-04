@@ -775,6 +775,11 @@ object Engine {
   }
 
   private fun shutdown() {
+    if (voiceTranslation) {
+      voiceTranslation = false
+      update { it.copy(translateMode = false) }
+      log("Sesle açılan çeviri modu kapatıldı")
+    }
     voiceActive = false
     turnJob?.cancel()
     turnJob = null
@@ -1043,6 +1048,57 @@ object Engine {
     return CLOSING_PHRASES.any { folded.contains(it) }
   }
 
+  /** Languages that can be named in a spoken "çeviri" command, folded, with their tags. */
+  private val SPOKEN_LANGUAGES =
+      listOf(
+          "ingilizce" to ("en-US" to "İngilizce"),
+          "almanca" to ("de-DE" to "Almanca"),
+          "italyanca" to ("it-IT" to "İtalyanca"),
+          "fransizca" to ("fr-FR" to "Fransızca"),
+          "rusca" to ("ru-RU" to "Rusça"),
+          "ispanyolca" to ("es-ES" to "İspanyolca"),
+          "portekizce" to ("pt-PT" to "Portekizce"),
+          "arapca" to ("ar-SA" to "Arapça"),
+          "japonca" to ("ja-JP" to "Japonca"),
+          "cince" to ("zh-CN" to "Çince"),
+          "korece" to ("ko-KR" to "Korece"),
+      )
+
+  /**
+   * A spoken request to start translation mode, such as "İtalyanca çeviri yap" or "çeviri modunu
+   * aç". Returns the language tag and its name, or null. "Bunu çevir" about something seen is
+   * left to Claude, so a plain "çevir" needs a language name and no pointing word.
+   */
+  private fun translationRequest(text: String): Pair<String, String>? {
+    val f = fold(text)
+    val named = SPOKEN_LANGUAGES.firstOrNull { f.contains(it.first) }?.second
+    val pointing = listOf("bunu", "sunu", "yazi", "tabela", "etiket", "menu").any { f.contains(it) }
+    val asked =
+        f.contains("ceviri") || f.contains("tercume") || (named != null && f.contains("cevir") && !pointing)
+    if (!asked) return null
+    if (named != null) return named
+    val current = _state.value.partnerLanguage.ifBlank { "en-US" }
+    val name = SPOKEN_LANGUAGES.firstOrNull { it.second.first == current }?.second?.second ?: current
+    return current to name
+  }
+
+  /** True while translation mode was switched on by voice: it ends with the conversation. */
+  private var voiceTranslation = false
+
+  private fun startVoiceTranslation(tag: String, name: String) {
+    log("Sesli komut: $name çeviri modu")
+    voiceTranslation = true
+    update { it.copy(translateMode = true, partnerLanguage = tag) }
+    prefs().edit().putString("partner_language", tag).apply()
+    turnJob =
+        scope.launch {
+          tts?.speak("Çeviri modu açık. $name dinliyorum. Bitirmek için gözlüğe dokun ya da durdur.")
+          awaitSpeechEnd()
+          stt?.destroy()
+          listenAfter(300)
+        }
+  }
+
   private fun onUtterance(text: String) {
     val heard = text.trim()
     if (heard.isEmpty()) {
@@ -1060,6 +1116,13 @@ object Engine {
         stop()
       }
       return
+    }
+    if (!_state.value.translateMode) {
+      val target = translationRequest(heard)
+      if (target != null) {
+        startVoiceTranslation(target.first, target.second)
+        return
+      }
     }
     if (_state.value.translateMode) {
       log("Duyulan (${listeningLanguage()}): “$heard”")
