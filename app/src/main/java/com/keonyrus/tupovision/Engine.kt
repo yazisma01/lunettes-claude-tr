@@ -157,7 +157,7 @@ object Engine {
   private const val META_AI_PACKAGE = "com.facebook.stella"
   private const val CLAUDE_KEY = "claude_api_key"
   // Spoken answers are short; this also caps what one question can cost.
-  private const val MAX_ANSWER_TOKENS = 500
+  private const val MAX_ANSWER_TOKENS = 1500
   private const val MAX_HISTORY = 6
   private const val MAX_LOG = 200
   private const val PHOTO_TIMEOUT_MS = 3000L
@@ -1138,7 +1138,7 @@ object Engine {
               "düzelt. Metni doğal, konuşma dilinde Türkçeye aslına sadık kalarak çevir; yorum, " +
               "tırnak işareti ve Latin harfli okunuş ekleme. Metin anlaşılmıyorsa yalnızca " +
               "şunu söyle: anlayamadım."
-      Claude.stream(key, Claude.buildBody(model, system, messages, 400)).collect { event ->
+      Claude.stream(key, Claude.buildBody(model, system, messages, 2000)).collect { event ->
         when (event) {
           is ClaudeEvent.Text -> {
             answer.append(event.delta)
@@ -1146,7 +1146,10 @@ object Engine {
             chunker.push(event.delta).forEach { say(it) }
           }
           is ClaudeEvent.ToolUse -> Unit
-          is ClaudeEvent.Done -> recordUsage(event.usage, model, countQuestion = true)
+          is ClaudeEvent.Done -> {
+            recordUsage(event.usage, model, countQuestion = true)
+            log("Çeviri bitiş nedeni: ${event.stopReason}")
+          }
         }
       }
       chunker.flush()?.let { say(it) }
@@ -1802,15 +1805,17 @@ object Engine {
                         _state.value.model,
                         "Türkçe, tek bir kısa cümleyle yanıt ver; \"sen\" diye hitap et.",
                         messages,
-                        80,
+                        1000,
                     ),
                 )
                 .collect { event ->
                   when (event) {
                     is ClaudeEvent.Text -> answer.append(event.delta)
                     is ClaudeEvent.ToolUse -> Unit
-                    is ClaudeEvent.Done ->
-                        recordUsage(event.usage, _state.value.model, countQuestion = false)
+                    is ClaudeEvent.Done -> {
+                      recordUsage(event.usage, _state.value.model, countQuestion = false)
+                      log("Test bitiş nedeni: ${event.stopReason}")
+                    }
                   }
                 }
             val text = answer.toString().trim()
