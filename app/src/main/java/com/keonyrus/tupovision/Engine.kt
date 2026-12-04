@@ -1072,9 +1072,12 @@ object Engine {
   private fun translationRequest(text: String): Pair<String, String>? {
     val f = fold(text)
     val named = SPOKEN_LANGUAGES.firstOrNull { f.contains(it.first) }?.second
-    val pointing = listOf("bunu", "sunu", "yazi", "tabela", "etiket", "menu").any { f.contains(it) }
-    val asked =
-        f.contains("ceviri") || f.contains("tercume") || (named != null && f.contains("cevir") && !pointing)
+    // Something to read in front of the user goes to Claude, who looks through the camera.
+    val pointing =
+        listOf("bunu", "sunu", "bu ", "su ", "yazi", "tabela", "etiket", "menu", "kagit", "belge", "ekran", "onumde")
+            .any { f.contains(it) }
+    if (pointing) return null
+    val asked = f.contains("ceviri") || f.contains("tercume") || (named != null && f.contains("cevir"))
     if (!asked) return null
     if (named != null) return named
     val current = _state.value.partnerLanguage.ifBlank { "en-US" }
@@ -1472,7 +1475,7 @@ object Engine {
           "et. Çok kısa ol: bir ya da iki kısa cümle, en fazla otuz kelime; ancak ayrıntı ya da " +
           "açıklama istenirse daha uzun yanıt ver. Doğrudan konuya gir, nezaket kalıbı ya da " +
           "soruyu yeniden ifade etme yok. Liste, biçimlendirme, emoji ya da bağlantı kullanma; " +
-          "sayıları ve birimleri sesli okunacağı gibi yazıyla yaz. Elle yapılan bir işte yardım " +
+          "sayıları ve birimleri sesli okunacağı gibi yazıyla yaz. Önündeki bir yazıyı, menüyü ya da tabelayı çevirmen istenirse “bak” aracıyla bak ve metni Türkçeye çevirip oku; menüde yemek adlarını kısaca açıkla, fiyat varsa söyle. Elle yapılan bir işte yardım " +
           "istendiğinde tüm prosedürü değil, yapılacak bir sonraki adımı söyle. Kullanıcının " +
           "gözlerinin önünde ne olduğuna “bak” aracıyla bakabilirsin, ama yalnızca soru bunu " +
           "gerektiriyorsa; bu durumda öncesinde hiçbir şey söylemeden doğrudan çağır. İstenmedikçe " +
