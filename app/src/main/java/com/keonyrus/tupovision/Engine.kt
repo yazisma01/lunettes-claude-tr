@@ -102,6 +102,10 @@ data class UiState(
     val photoMode: Boolean = false,
     val wakeWord: String = "",
     val language: String = "en-US",
+    /** Names the recognizer tends to misspell, typed by the user; kept only on the phone. */
+    val vocabulary: String = "",
+    /** Bumped when a note is saved, so the notes list reloads. */
+    val notesVersion: Int = 0,
     /** True: live voice through Gemini Live. False: ChatGPT plan with on-phone speech. */
     val liveMode: Boolean = false,
     val geminiKeySet: Boolean = false,
@@ -158,6 +162,7 @@ object Engine {
   private const val CLAUDE_KEY = "claude_api_key"
   // Spoken answers are short; this also caps what one question can cost.
   private const val MAX_ANSWER_TOKENS = 1500
+  private const val MAX_TOOL_ROUNDS = 4
   private const val MAX_HISTORY = 6
   private const val MAX_LOG = 200
   private const val PHOTO_TIMEOUT_MS = 3000L
@@ -259,6 +264,7 @@ object Engine {
           // The gesture opens the conversation: a wake word only made phrases disappear.
           wakeWord = "",
           language = prefs.getString("language", null) ?: "tr-TR",
+          vocabulary = prefs.getString("vocabulary", "") ?: "",
           geminiKeySet = SecureStore.get(app, GEMINI_KEY) != null,
           liveMode = prefs.getBoolean("live_mode", false),
           bargeIn = prefs.getBoolean("barge_in", true),
@@ -437,6 +443,24 @@ object Engine {
   fun setWakeWord(value: String) {
     update { it.copy(wakeWord = value) }
     prefs().edit().putString("wake_word", value).apply()
+  }
+
+  fun setVocabulary(value: String) {
+    update { it.copy(vocabulary = value) }
+    prefs().edit().putString("vocabulary", value).apply()
+  }
+
+  fun noteDeleted() {
+    update { it.copy(notesVersion = it.notesVersion + 1) }
+  }
+
+  /** The user's list of names, as a hint for correcting speech-recognition mistakes. */
+  private fun vocabularyHint(): String {
+    val names = _state.value.vocabulary.trim()
+    if (names.isEmpty()) return ""
+    return " Konuşma tanıma yabancı ve özel adları yanlış yazabilir. Kullanıcının sık geçen " +
+        "adları şunlar: " + names.replace(Regex("\\s*\\n\\s*"), "; ") +
+        ". Duyulan metindeki benzer sesli kelimeleri bu adlara göre düzelt ve bu yazımla kullan."
   }
 
   fun setLanguage(value: String) {
@@ -1203,7 +1227,7 @@ object Engine {
               "tanımadan geliyor: yazıya dökme hataları içerebilir, bunları olası anlama göre " +
               "düzelt. Metni doğal, konuşma dilinde Türkçeye aslına sadık kalarak çevir; yorum, " +
               "tırnak işareti ve Latin harfli okunuş ekleme. Metin anlaşılmıyorsa yalnızca " +
-              "şunu söyle: anlayamadım."
+              "şunu söyle: anlayamadım." + vocabularyHint()
       Claude.stream(key, Claude.buildBody(model, system, messages, 2000)).collect { event ->
         when (event) {
           is ClaudeEvent.Text -> {
@@ -1299,76 +1323,86 @@ object Engine {
       }
       messages.put(Claude.textMessage("user", question))
 
-      // First call: Claude answers directly, or asks to look through the glasses.
-      var toolId: String? = null
-      var toolName = ""
-      var toolInput = "{}"
-      var stopReason = ""
-      Claude.stream(key, Claude.buildBody(settings.model, instructions(), messages, MAX_ANSWER_TOKENS))
-          .collect { event ->
-            when (event) {
-              is ClaudeEvent.Text -> {
-                answer.append(event.delta)
-                update { it.copy(answer = answer.toString()) }
-                chunker.push(event.delta).forEach { say(it) }
-              }
-              is ClaudeEvent.ToolUse -> {
-                if (event.name == Claude.LOOK_TOOL || event.name == Claude.REMIND_TOOL) {
-                  toolId = event.id
-                  toolName = event.name
-                }
-              }
-              is ClaudeEvent.ToolInput -> {
-                if (event.id == toolId) toolInput = event.json.ifBlank { "{}" }
-              }
-              is ClaudeEvent.Done -> {
-                stopReason = event.stopReason
-                recordUsage(event.usage, settings.model, countQuestion = true)
-              }
-            }
-          }
-      chunker.flush()?.let { say(it) }
-
-      val usedId = toolId
-      val usedTool = stopReason == "tool_use" && usedId != null
-      val looked = usedTool && toolName == Claude.LOOK_TOOL
-      if (usedTool && usedId != null) {
-        update { it.copy(phase = Phase.THINKING) }
-        if (toolName == Claude.LOOK_TOOL) {
-          log("Claude bakmak istiyor")
-          // Camera on and off runs on the main thread, like every other session call.
-          val jpeg = acquireFrame()
-          val preview = withContext(Dispatchers.Default) { jpeg?.let { Frames.preview(it) } }
-          update { it.copy(frame = preview, frameInfo = Frames.info) }
-          if (jpeg == null) log("Gözlükten görüntü yok")
-          messages.put(Claude.toolCallMessage(answer.toString(), usedId, Claude.LOOK_TOOL))
-          messages.put(Claude.toolResultMessage(usedId, jpeg))
-        } else {
-          val input = runCatching { org.json.JSONObject(toolInput) }.getOrDefault(org.json.JSONObject())
-          val outcome =
-              withContext(Dispatchers.IO) {
-                Reminders.add(app, input.optString("zaman"), input.optString("metin"))
-              }
-          log("Hatırlatıcı: ${outcome.message}")
-          messages.put(Claude.toolCallMessage(answer.toString(), usedId, Claude.REMIND_TOOL, input))
-          messages.put(Claude.textToolResultMessage(usedId, outcome.message, !outcome.ok))
-        }
-        if (answer.isNotEmpty()) answer.append(' ')
-        // Second call: the answer, now with the picture.
+      // Claude answers directly, or uses tools first (camera, reminder, notes); a few rounds at
+      // most, so "look, then save a note" works in one question.
+      var looked = false
+      var lastJpeg: ByteArray? = null
+      var round = 0
+      while (true) {
+        round += 1
+        var toolId: String? = null
+        var toolName = ""
+        var toolInput = "{}"
+        var stopReason = ""
+        val roundText = StringBuilder()
         Claude.stream(key, Claude.buildBody(settings.model, instructions(), messages, MAX_ANSWER_TOKENS))
             .collect { event ->
               when (event) {
                 is ClaudeEvent.Text -> {
                   answer.append(event.delta)
+                  roundText.append(event.delta)
                   update { it.copy(answer = answer.toString()) }
                   chunker.push(event.delta).forEach { say(it) }
                 }
-                is ClaudeEvent.ToolUse -> Unit
-          is ClaudeEvent.ToolInput -> Unit
-                is ClaudeEvent.Done -> recordUsage(event.usage, settings.model, countQuestion = false)
+                is ClaudeEvent.ToolUse -> {
+                  if (toolId == null) {
+                    toolId = event.id
+                    toolName = event.name
+                  }
+                }
+                is ClaudeEvent.ToolInput -> {
+                  if (event.id == toolId) toolInput = event.json.ifBlank { "{}" }
+                }
+                is ClaudeEvent.Done -> {
+                  stopReason = event.stopReason
+                  recordUsage(event.usage, settings.model, countQuestion = round == 1)
+                }
               }
             }
         chunker.flush()?.let { say(it) }
+        val usedId = toolId
+        if (stopReason != "tool_use" || usedId == null || round > MAX_TOOL_ROUNDS) break
+        update { it.copy(phase = Phase.THINKING) }
+        val input = runCatching { org.json.JSONObject(toolInput) }.getOrDefault(org.json.JSONObject())
+        messages.put(Claude.toolCallMessage(roundText.toString(), usedId, toolName, input))
+        when (toolName) {
+          Claude.LOOK_TOOL -> {
+            log("Claude bakmak istiyor")
+            // Camera on and off runs on the main thread, like every other session call.
+            val jpeg = acquireFrame()
+            val preview = withContext(Dispatchers.Default) { jpeg?.let { Frames.preview(it) } }
+            update { it.copy(frame = preview, frameInfo = Frames.info) }
+            if (jpeg == null) log("Gözlükten görüntü yok") else looked = true
+            if (jpeg != null) lastJpeg = jpeg
+            messages.put(Claude.toolResultMessage(usedId, jpeg))
+          }
+          Claude.REMIND_TOOL -> {
+            val outcome =
+                withContext(Dispatchers.IO) {
+                  Reminders.add(app, input.optString("zaman"), input.optString("metin"))
+                }
+            log("Hatırlatıcı: ${outcome.message}")
+            messages.put(Claude.textToolResultMessage(usedId, outcome.message, !outcome.ok))
+          }
+          Claude.NOTE_TOOL -> {
+            val photo = if (input.optBoolean("fotograf_kaydet", true)) lastJpeg else null
+            val where = withContext(Dispatchers.IO) { Places.current(app) }
+            val outcome =
+                withContext(Dispatchers.IO) {
+                  Notes.add(app, input.optString("konu"), input.optString("icerik"), photo, where)
+                }
+            log("Not: ${outcome.message}")
+            update { it.copy(notesVersion = it.notesVersion + 1) }
+            messages.put(Claude.textToolResultMessage(usedId, outcome.message, !outcome.ok))
+          }
+          Claude.READ_NOTES_TOOL -> {
+            val text = withContext(Dispatchers.IO) { Notes.forClaude(app) }
+            log("Notlar okundu")
+            messages.put(Claude.textToolResultMessage(usedId, text, false))
+          }
+          else -> messages.put(Claude.textToolResultMessage(usedId, "Bilinmeyen araç.", true))
+        }
+        if (answer.isNotEmpty() && !answer.endsWith(" ")) answer.append(' ')
       }
 
       val text = answer.toString().trim()
@@ -1484,7 +1518,12 @@ object Engine {
           "bir görüntüye dayanıyordu: bu nedenle onları sorgulama ve bu işareti asla sesli " +
           "tekrarlama. Kullanıcı bir şeyi belirli bir zamanda hatırlatmanı isterse “hatirlat” " +
           "aracını kullan, ardından kurulan gün ve saati kısaca onayla; araç hata verirse " +
-          "nedenini söyle. Şu anki tarih ve saat: " +
+          "nedenini söyle. Kullanıcı gördüğü bir şeyi kaydetmeni isterse (park yeri, tren " +
+          "tablosu, levha, belge gibi) önce “bak” aracıyla bak, sonra önemli bilgiyi yazıya " +
+          "dökerek “not_al” aracıyla kaydet; kaydettiğin bilgiyi kısaca söyle. Daha önce " +
+          "kaydedilmiş bir şey sorulursa (arabam nerede, trenim kaçta gibi) “notlari_oku” " +
+          "aracıyla notlara bak ve en ilgili, en yeni notu kullan; notta adres varsa söyle." +
+          vocabularyHint() + " Şu anki tarih ve saat: " +
           java.text.SimpleDateFormat("d MMMM yyyy EEEE, HH:mm", Locale.forLanguageTag("tr-TR"))
               .format(Date()) +
           "."

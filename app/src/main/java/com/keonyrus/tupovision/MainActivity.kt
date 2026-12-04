@@ -132,6 +132,8 @@ class MainActivity : ComponentActivity() {
     wanted.addAll(Engine.REQUIRED_PERMISSIONS)
     // Optional: lets Claude put spoken reminders into the phone's calendar.
     wanted.addAll(Reminders.PERMISSIONS)
+    // Optional: notes record where they were taken; without it they are saved without a place.
+    wanted.addAll(Places.PERMISSIONS)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       wanted.add(Manifest.permission.POST_NOTIFICATIONS)
     }
@@ -208,6 +210,7 @@ private fun Screen(
     ClaudeSection(state)
     LiveSection(state)
     StandbySection(state, onNotificationAccess)
+    NotesSection(state)
     SettingsSection(state)
     LogSection(state, onCopyLog, onShareLog)
   }
@@ -613,6 +616,20 @@ private fun SettingsSection(state: UiState) {
         enabled = !state.running,
         modifier = Modifier.fillMaxWidth(),
     )
+    OutlinedTextField(
+        value = state.vocabulary,
+        onValueChange = { Engine.setVocabulary(it) },
+        label = { Text("Özel adlar") },
+        supportingText = {
+          Text(
+              "Firma, kişi ve ürün adları; virgülle ya da her satıra bir tane. Claude, ses " +
+                  "tanımanın yanlış yazdığı adları bunlara göre düzeltir. Yalnızca bu telefonda saklanır.",
+          )
+        },
+        minLines = 3,
+        maxLines = 8,
+        modifier = Modifier.fillMaxWidth(),
+    )
   }
 }
 
@@ -721,6 +738,66 @@ private fun NumberField(value: Int, label: String, onChange: (Int) -> Unit) {
       keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
       modifier = Modifier.fillMaxWidth(),
   )
+}
+
+@Composable
+private fun NotesSection(state: UiState) {
+  val context = androidx.compose.ui.platform.LocalContext.current
+  var notes by remember { mutableStateOf(emptyList<Notes.Note>()) }
+  androidx.compose.runtime.LaunchedEffect(state.notesVersion) {
+    notes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Notes.list(context) }
+  }
+  Section("Notlar") {
+    Text(
+        "“Park yerini kaydet” ya da “Bu tabloyu kaydet” de; sonra “Arabam nerede?” diye sor. " +
+            "Fotoğraflar galeride GozlukClaude albümünde, metinler Belgeler/GozlukClaude klasöründe.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    if (notes.isEmpty()) Text("Henüz not yok.", style = MaterialTheme.typography.bodySmall)
+    notes.take(30).forEach { note ->
+      Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text(Notes.describe(note).substringBefore('\n'), style = MaterialTheme.typography.titleSmall)
+          Text(note.text, style = MaterialTheme.typography.bodyMedium)
+          note.address?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+          Row {
+            note.mapLink?.let { link ->
+              TextButton(
+                  onClick = {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link))) }
+                  },
+              ) {
+                Text("Haritada aç")
+              }
+            }
+            note.photo?.let { photo ->
+              TextButton(
+                  onClick = {
+                    runCatching {
+                      context.startActivity(
+                          Intent(Intent.ACTION_VIEW)
+                              .setDataAndType(Uri.parse(photo), "image/jpeg")
+                              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                      )
+                    }
+                  },
+              ) {
+                Text("Fotoğraf")
+              }
+            }
+            TextButton(
+                onClick = {
+                  Notes.delete(context, note.id)
+                  Engine.noteDeleted()
+                },
+            ) {
+              Text("Sil")
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 @Composable

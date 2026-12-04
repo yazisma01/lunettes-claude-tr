@@ -40,6 +40,11 @@ object Claude {
   private const val API_VERSION = "2023-06-01"
   const val LOOK_TOOL = "bak"
   const val REMIND_TOOL = "hatirlat"
+  const val NOTE_TOOL = "not_al"
+  const val READ_NOTES_TOOL = "notlari_oku"
+
+  private fun prop(type: String, description: String): JSONObject =
+      JSONObject().put("type", type).put("description", description)
 
   /** The one tool: a picture of what the wearer is looking at, taken when Claude calls it. */
   fun tools(): JSONArray =
@@ -88,6 +93,50 @@ object Claude {
                           )
                           .put("required", JSONArray().put("zaman").put("metin")),
                   ),
+          )
+          .put(
+              JSONObject()
+                  .put("name", NOTE_TOOL)
+                  .put(
+                      "description",
+                      "Kullanıcının gördüğü bir şeyi telefonundaki notlara kaydeder: son çekilen " +
+                          "fotoğraf, yazıya dökülmüş bilgi, tarih-saat ve varsa konum. Park yeri, tren " +
+                          "ya da uçuş tablosu, levha, belge gibi şeyleri kaydetmesi istendiğinde, önce " +
+                          "“bak” aracıyla baktıktan sonra kullan.",
+                  )
+                  .put(
+                      "input_schema",
+                      JSONObject()
+                          .put("type", "object")
+                          .put(
+                              "properties",
+                              JSONObject()
+                                  .put("konu", prop("string", "Kısa başlık, ör. Otopark, Tren saatleri"))
+                                  .put(
+                                      "icerik",
+                                      prop(
+                                          "string",
+                                          "Görüntüdeki önemli bilgi, eksiksiz ve Türkçe: kat, sütun, " +
+                                              "renk, sefer saatleri, peron, numaralar.",
+                                      ),
+                                  )
+                                  .put(
+                                      "fotograf_kaydet",
+                                      prop("boolean", "Son fotoğraf da kaydedilsin mi; varsayılan evet"),
+                                  ),
+                          )
+                          .put("required", JSONArray().put("konu").put("icerik")),
+                  ),
+          )
+          .put(
+              JSONObject()
+                  .put("name", READ_NOTES_TOOL)
+                  .put(
+                      "description",
+                      "Kullanıcının daha önce kaydettiği notları, yeniden eskiye, tarih, konum ve " +
+                          "adresleriyle getirir. Kaydedilmiş bir şey sorulduğunda kullan.",
+                  )
+                  .put("input_schema", JSONObject().put("type", "object").put("properties", JSONObject())),
           )
 
   fun textMessage(role: String, text: String): JSONObject =
