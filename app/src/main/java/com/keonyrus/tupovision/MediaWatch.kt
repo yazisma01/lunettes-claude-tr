@@ -44,6 +44,8 @@ object MediaWatch {
   // One gesture causes a burst of session changes; it must toggle once.
   private const val DEBOUNCE_MS = 4000L
   private const val SILENCE_MS = 6000L
+  /** After the user's own music, how long play signals still count as music. */
+  private const val MUSIC_GRACE_MS = 3 * 60_000L
   private const val MIN_STOP_DELAY_MS = 20_000L
 
   private val handler = Handler(Looper.getMainLooper())
@@ -53,6 +55,9 @@ object MediaWatch {
   private var armed = false
   private var lastTriggerAt = 0L
   private var lastIgnoredAt = 0L
+  /** When the user's own music was last heard playing; a gesture never starts while it plays. */
+  private var lastMusicAt = 0L
+  private var lastMusicLogAt = 0L
   // The music app may start playing a moment after the gesture was handled; keep it quiet.
   private var silenceUntil = 0L
   private var appContext: Context? = null
@@ -182,6 +187,7 @@ object MediaWatch {
   private fun onState(controller: MediaController, state: PlaybackState?) {
     if (!armed) return
     val code = state?.state ?: -1
+    val previous = lastLogged[controller.packageName]
     if (lastLogged.put(controller.packageName, code) != code) {
       Engine.log("Media: ${controller.packageName} is ${stateName(state)}")
     }
@@ -196,13 +202,29 @@ object MediaWatch {
       return
     }
     if (justStarted) return
+    val playing =
+        state.state == PlaybackState.STATE_PLAYING || state.state == PlaybackState.STATE_BUFFERING
+    val wasPlaying =
+        previous == PlaybackState.STATE_PLAYING || previous == PlaybackState.STATE_BUFFERING
+    // The user pausing their own music (not this app pausing a gesture's music) counts as music.
+    if (!playing && wasPlaying && now - lastTriggerAt > SILENCE_MS) lastMusicAt = now
     // Asked to play: it either starts, or fails because nobody is signed in. Both count.
     val asked =
-        state.state == PlaybackState.STATE_PLAYING ||
-            state.state == PlaybackState.STATE_BUFFERING ||
+        playing ||
             state.state == PlaybackState.STATE_CONNECTING ||
             state.state == PlaybackState.STATE_ERROR
-    if (asked) trigger(controller)
+    if (!asked) return
+    // Music that was already playing, or played a moment ago, is the user listening: a new
+    // track buffering or a tap to resume must not be taken for a gesture and stopped.
+    if (wasPlaying || now - lastMusicAt < MUSIC_GRACE_MS) {
+      if (playing) lastMusicAt = now
+      if (now - lastMusicLogAt > MUSIC_GRACE_MS) {
+        lastMusicLogAt = now
+        Engine.log("Medya: müzik dinleniyor, dokunuş sayılmadı")
+      }
+      return
+    }
+    trigger(controller)
   }
 
   private fun trigger(controller: MediaController) {
